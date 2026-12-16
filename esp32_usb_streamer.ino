@@ -18,13 +18,14 @@ constexpr uint8_t ECHO_PINS[4] = { 18, 35, 34, 33 };
 
 constexpr unsigned long TDM_INTERVAL_MS      = 25;    // 25 ms per sensor -> 100 ms full frame (~10 Hz)
 constexpr unsigned long ECHO_TIMEOUT_US      = 4000;  // 4 ms max wait (~68 cm)
-constexpr float         MIN_RANGE_CM         = 6.0f;
+constexpr float         MIN_RANGE_CM         = 2.0f;
 constexpr float         MAX_RANGE_CM         = 40.0f;
 constexpr int           FILTER_SAMPLES       = 3;     // Median across 3 rapid samples per TDM slot
 constexpr float         MAX_DISTANCE_JUMP_CM = 20.0f; // Reject single-frame echo spikes > 20 cm
 
 float   distCM[4]     = { -1.0f, -1.0f, -1.0f, -1.0f };
 float   prevValid[4]  = { -1.0f, -1.0f, -1.0f, -1.0f };
+bool    jumpPending[4] = { false, false, false, false };
 uint8_t nextSensorIdx = 0;
 unsigned long lastSampleMs = 0;
 
@@ -83,9 +84,13 @@ float readFilteredUltrasonicCM(uint8_t idx) {
     : (readings[(validCount / 2) - 1] + readings[validCount / 2]) / 2.0f;
 
   if (prevValid[idx] > 0.0f && fabsf(median - prevValid[idx]) > MAX_DISTANCE_JUMP_CM) {
-    return prevValid[idx];
+    if (!jumpPending[idx]) {      // hold once; accept if it persists
+      jumpPending[idx] = true;
+      return prevValid[idx];
+    }
   }
 
+  jumpPending[idx] = false;
   prevValid[idx] = median;
   return median;
 }

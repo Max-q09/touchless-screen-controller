@@ -1,6 +1,6 @@
 """
 Touchless T-Bar Backend Controller (Python + USB Serial + PyAutoGUI)
-Uses a Rising-Edge Event Queue (overlap-tolerant) + IDEA_AG's averaged refZ
+Classifies one gesture per hand entry/exit + IDEA_AG's averaged refZ
 calibration, Schmitt-trigger hysteresis, and smooth scroll/zoom/pan commands.
 
 Usage:
@@ -30,24 +30,20 @@ UNLOCK_MAX_CM = 26.0
 
 PALM_HOLD_S = 1.0         # Hold L, C, R in 14-26 cm for 1.0 s -> avg(dC) = refZ
 AUTO_LOCK_S = 10.0        # Stay unlocked 10 s between gestures for easy demos
-UNLOCK_GRACE_S = 0.4      # Ignore initial hand shift right after unlock
 COOLDOWN_S = 1.5          # Cooldown after discrete swipes to block return stroke
 
 X_SWIPE_TIMEOUT_S = 2.5   # Max window for L->C->R or R->C->L rising-edge sequence
-Y_SWIPE_TIMEOUT_S = 2.2   # Max window for C->B or B->C rising-edge sequence
-SIDE_HOLD_ARM_S = 1.2     # Hold L or R continuously for 1.2 s to start panning
-PAN_CADENCE_S = 1.00      # 1 gentle pan step every 1.0 s
+SIDE_HOLD_ARM_S = 1.0    # Hold L or R continuously for 1.0 s to start panning
 
-ZOOM_ARM_S = 1.20         # Hold C continuously for 1.2 s to enter Zoom (gives 1.2s for C->B)
-ZOOM_TRIGGER_CM = 5.0     # IDEA_AG Schmitt trigger: start Zoom at +/- 5.0 cm from refZ
-ZOOM_RELEASE_CM = 3.0     # IDEA_AG Schmitt release: stop Zoom inside +/- 3.0 cm
-ZOOM_CADENCE_S = 1.00     # 1 zoom step every 1.0 s (slow & controllable)
-ZOOM_EXIT_BUF_LEN = 3     # 3 frames (~300 ms) exit-glitch delay buffer
+PAN_MIN_CM, PAN_MAX_CM = 10.0, 20.0   # inclusive: Pan
+CLOSE_MAX_CM, FAR_MIN_CM = 9.0, 21.0  # <=9: Zoom In / Scroll Down; >=21: Zoom Out / Scroll Up
+HOLD_STEADY_FRAMES = 5    # last 5 readings must agree on the height zone
+REPEAT_S = 0.75           # held action repeats every 0.75 s
 
 # IDEA_AG PyAutoGUI step sizes
-ZOOM_AMOUNT = 1
-SCROLL_AMOUNT = 3
-PAN_AMOUNT = 3
+ZOOM_AMOUNT = 5
+SCROLL_AMOUNT = 30
+PAN_AMOUNT = 15
 
 DEBOUNCE_FRAMES = 2       # Require 2 consecutive frames to confirm sensor presence
 LOG_INTERVAL_S = 2.00     # Print 1 sensor reading line every 2.0 s
@@ -99,7 +95,7 @@ class CommandExecutor:
             pyautogui.scroll(-SCROLL_AMOUNT)
 
     def zoom_in(self):
-        print(f"[CMD] ZOOM IN (deltaZ <= -{ZOOM_TRIGGER_CM:.1f}) -> Ctrl + Scroll(+{ZOOM_AMOUNT})")
+        print(f"[CMD] ZOOM IN (L closer) -> Ctrl + Scroll(+{ZOOM_AMOUNT})")
         if not self.dry_run:
             try:
                 pyautogui.keyDown("ctrl")
@@ -108,7 +104,7 @@ class CommandExecutor:
                 pyautogui.keyUp("ctrl")
 
     def zoom_out(self):
-        print(f"[CMD] ZOOM OUT (deltaZ >= +{ZOOM_TRIGGER_CM:.1f}) -> Ctrl + Scroll(-{ZOOM_AMOUNT})")
+        print(f"[CMD] ZOOM OUT (L farther) -> Ctrl + Scroll(-{ZOOM_AMOUNT})")
         if not self.dry_run:
             try:
                 pyautogui.keyDown("ctrl")
@@ -131,31 +127,26 @@ class TBarController:
         self.prev_present = [False, False, False, False]
         self.hold_start = [None, None, None, None]
 
-        # Rising-edge event queue: deque of (sensor_name, timestamp)
-        self.events = deque(maxlen=12)
-        self.y_dominant = None       # Tracks 'C' or 'B' dominance for overlap-safe Scroll U/D
-        self.y_dom_time = 0.0
-
         # Multi-sample calibration buffer for refZ
         self.palm_hold_start = None
         self.ref_samples = []
 
         self.last_activity = time.monotonic()
-        self.unlock_grace_until = 0.0
         self.cooldown_until = 0.0
-        self.last_pan_time = 0.0
-
-        # Zoom hysteresis state (IDLE / ZOOMING_IN / ZOOMING_OUT)
-        self.zoom_mode = "IDLE"
-        self.last_zoom_emit = 0.0
-        self.zoom_buf = [0] * ZOOM_EXIT_BUF_LEN
+        self.recent = [deque(maxlen=HOLD_STEADY_FRAMES) for _ in range(4)]
+        self.hold_sensor, self.hold_action, self.last_repeat = 0, None, 0.0
 
         self.last_log_time = 0.0
+
+        # One "episode" = hand enters the field until it fully leaves
+        self.onset = {}            # sensor name -> time first seen in this episode
+        self.wait_clear = False    # ignore everything until the hand is removed
 
     def _update_presence(self, dists, now):
         self.prev_present = list(self.present)
         for i, d in enumerate(dists):
             if d > 0:
+                self.recent[i].append(d)
                 self.on_streak[i] += 1
                 self.off_streak[i] = 0
                 if self.on_streak[i] >= DEBOUNCE_FRAMES:
@@ -165,6 +156,7 @@ class TBarController:
                 self.on_streak[i] = 0
                 if self.off_streak[i] >= DEBOUNCE_FRAMES:
                     self.present[i] = False
+                    self.recent[i].clear()
 
             if self.present[i] and not self.prev_present[i]:
                 self.hold_start[i] = now
@@ -175,46 +167,44 @@ class TBarController:
     def _in_unlock_band(d):
         return UNLOCK_MIN_CM <= d <= UNLOCK_MAX_CM
 
-    def _clear_zoom_state(self):
-        self.zoom_mode = "IDLE"
-        self.zoom_buf = [0] * ZOOM_EXIT_BUF_LEN
-
-    def _record_rising_edges(self, now):
-        for i, name in enumerate(SENSOR_NAMES):
-            if self.present[i] and not self.prev_present[i]:
-                self.events.append((name, now))
-        cutoff = now - max(X_SWIPE_TIMEOUT_S, Y_SWIPE_TIMEOUT_S)
-        while self.events and self.events[0][1] < cutoff:
-            self.events.popleft()
-
-    def _match_sequence(self, seq, max_span_s):
-        """Return True if sensor names in `seq` appear in strictly increasing time order."""
-        idx = 0
-        t_first = None
-        t_prev = None
-        for name, ts in self.events:
-            if name == seq[idx]:
-                if idx == 0:
-                    t_first = ts
-                    t_prev = ts
-                    idx += 1
-                elif ts > t_prev:
-                    t_prev = ts
-                    idx += 1
-                    if idx == len(seq):
-                        return (ts - t_first) <= max_span_s
-        return False
-
     def _reset_to_unlocked(self, now, cooldown_s=0.0):
         self.state = "UNLOCKED"
-        self.events.clear()
+        self.onset.clear()
+        self.wait_clear = True
         self.hold_start = [None, None, None, None]
-        self.y_dominant = None
         if cooldown_s > 0:
             self.cooldown_until = now + cooldown_s
 
-    def step(self, dists):
-        now = time.monotonic()
+    def _classify(self):
+        """Decide ONE swipe from a finished episode. Sideways beats front/back."""
+        o = self.onset
+        if "L" in o or "R" in o:
+            if "L" in o and "C" in o and "R" in o:
+                if o["L"] <= o["C"] <= o["R"] and o["L"] < o["R"]:
+                    return self.cmd.next_item
+                if o["R"] <= o["C"] <= o["L"] and o["R"] < o["L"]:
+                    return self.cmd.prev_item
+            return None            # touched a side sensor: never a scroll
+        return None
+
+    def _zone(self, i):
+        """Height zone of the last few readings: 'near', 'closer', 'farther' or None."""
+        if len(self.recent[i]) < HOLD_STEADY_FRAMES:
+            return None
+        zones = set()
+        for d in self.recent[i]:
+            if PAN_MIN_CM <= d <= PAN_MAX_CM:
+                zones.add("near")
+            elif d <= CLOSE_MAX_CM:
+                zones.add("closer")
+            elif d >= FAR_MIN_CM:
+                zones.add("farther")
+            else:
+                zones.add(None)
+        return zones.pop() if len(zones) == 1 else None
+
+    def step(self, dists, now=None):
+        now = time.monotonic() if now is None else now
         self._update_presence(dists, now)
         dL, dC, dR, dB = dists
         pL, pC, pR, pB = self.present
@@ -231,8 +221,6 @@ class TBarController:
             self.state = "LOCKED"
             self.palm_hold_start = None
             self.ref_samples.clear()
-            self.events.clear()
-            self._clear_zoom_state()
             print("[STATE] LOCKED (10s inactivity)")
             return
 
@@ -250,136 +238,60 @@ class TBarController:
                         self.palm_hold_start = None
                         self.ref_samples.clear()
                         self.last_activity = now
-                        self.unlock_grace_until = now + UNLOCK_GRACE_S
                         print(f"[STATE] UNLOCKED | refZ = {self.ref_z:.1f} cm (avg of {n_samples} samples)")
             else:
                 self.palm_hold_start = None
                 self.ref_samples.clear()
 
         elif self.state == "UNLOCKED":
-            if now < self.unlock_grace_until or now < self.cooldown_until:
-                self.events.clear()
+            if not any_present:
+                if not self.wait_clear and self.onset and now >= self.cooldown_until:
+                    first = min(self.onset.values())
+                    action = self._classify()
+                    if action and now - first <= X_SWIPE_TIMEOUT_S:
+                        action()
+                        self.cooldown_until = now + COOLDOWN_S
+                self.onset.clear()
+                self.wait_clear = False
                 return
 
-            self._record_rising_edges(now)
-
-            # 1. Check overlap-tolerant rising-edge sequences
-            if self._match_sequence(("L", "C", "R"), X_SWIPE_TIMEOUT_S):
-                self.cmd.next_item()
-                self._reset_to_unlocked(now, COOLDOWN_S)
-                return
-            if self._match_sequence(("R", "C", "L"), X_SWIPE_TIMEOUT_S):
-                self.cmd.prev_item()
-                self._reset_to_unlocked(now, COOLDOWN_S)
-                return
-            if self._match_sequence(("C", "B"), Y_SWIPE_TIMEOUT_S):
-                self.cmd.scroll_up()
-                self._reset_to_unlocked(now, COOLDOWN_S)
-                return
-            if self._match_sequence(("B", "C"), Y_SWIPE_TIMEOUT_S):
-                self.cmd.scroll_down()
-                self._reset_to_unlocked(now, COOLDOWN_S)
+            if self.wait_clear or now < self.cooldown_until:
+                self.wait_clear = True   # return stroke must leave the field first
                 return
 
-            # Dominance-shift fallback for C <-> B when both sensors read simultaneously
-            if pC and pB:
-                cur_dom = "C" if dC <= dB else "B"
-                if self.y_dominant is None:
-                    self.y_dominant = cur_dom
-                    self.y_dom_time = now
-                elif cur_dom != self.y_dominant and (now - self.y_dom_time <= Y_SWIPE_TIMEOUT_S):
-                    if self.y_dominant == "C" and cur_dom == "B":
-                        self.cmd.scroll_up()
-                        self._reset_to_unlocked(now, COOLDOWN_S)
-                        return
-                    if self.y_dominant == "B" and cur_dom == "C":
-                        self.cmd.scroll_down()
-                        self._reset_to_unlocked(now, COOLDOWN_S)
-                        return
-            elif pC and not pB:
-                self.y_dominant = "C"
-                self.y_dom_time = now
-            elif pB and not pC:
-                self.y_dominant = "B"
-                self.y_dom_time = now
-            else:
-                self.y_dominant = None
+            for i, name in enumerate(SENSOR_NAMES):
+                if self.present[i]:
+                    self.onset.setdefault(name, now)
+            seen = self.onset
 
-            # 2. Continuous holds (dominant-sensor check tolerates mild edge overlap)
-            if pL and not pR and not pB and (not pC or dL < dC):
-                if self.hold_start[0] is not None and (now - self.hold_start[0] >= SIDE_HOLD_ARM_S):
-                    self.state = "PAN_LEFT"
-                    self.events.clear()
-                    self.cmd.pan_left()
-                    self.last_pan_time = now
-                    return
+            sides = (
+                (0, "R", pL, dL, {"near": self.cmd.pan_left,
+                                  "closer": self.cmd.zoom_in,
+                                  "farther": self.cmd.zoom_out}),
+                (2, "L", pR, dR, {"near": self.cmd.pan_right,
+                                  "closer": self.cmd.scroll_down,
+                                  "farther": self.cmd.scroll_up}),
+            )
+            for i, other, on, d, actions in sides:
+                if not on or other in seen or (pC and not 0 < d < dC):
+                    continue
+                if self.hold_start[i] is None or now - self.hold_start[i] < SIDE_HOLD_ARM_S:
+                    continue
+                zone = self._zone(i)
+                if zone:
+                    self.state = "HOLD"
+                    self.hold_sensor, self.hold_action = i, actions[zone]  # locked
+                    self.hold_action()
+                    self.last_repeat = now
+                    break
 
-            if pR and not pL and not pB and (not pC or dR < dC):
-                if self.hold_start[2] is not None and (now - self.hold_start[2] >= SIDE_HOLD_ARM_S):
-                    self.state = "PAN_RIGHT"
-                    self.events.clear()
-                    self.cmd.pan_right()
-                    self.last_pan_time = now
-                    return
-
-            c_dominant = pC and not pB and (not pL or dC <= dL) and (not pR or dC <= dR)
-            if c_dominant and self.hold_start[1] is not None and (now - self.hold_start[1] >= ZOOM_ARM_S):
-                self.state = "ZOOM_HYSTERESIS"
-                self.events.clear()
-                self._clear_zoom_state()
-                self.last_zoom_emit = now - ZOOM_CADENCE_S
-                print(f"[STATE] ZOOM_HYSTERESIS (refZ = {self.ref_z:.1f} cm)")
-
-        elif self.state == "PAN_LEFT":
-            if not pL:
-                self._reset_to_unlocked(now, cooldown_s=0.4)
-            elif now - self.last_pan_time >= PAN_CADENCE_S:
-                self.cmd.pan_left()
-                self.last_pan_time = now
-
-        elif self.state == "PAN_RIGHT":
-            if not pR:
-                self._reset_to_unlocked(now, cooldown_s=0.4)
-            elif now - self.last_pan_time >= PAN_CADENCE_S:
-                self.cmd.pan_right()
-                self.last_pan_time = now
-
-        elif self.state == "ZOOM_HYSTERESIS":
-            if not pC or dC <= 0:
-                self._clear_zoom_state()
+        elif self.state == "HOLD":
+            i = self.hold_sensor
+            if not self.present[i]:
                 self._reset_to_unlocked(now)
-                print("[STATE] ZOOM_EXIT (buffer discarded)")
-                return
-
-            # Shift out oldest buffered zoom step (3-frame exit-glitch protection)
-            ready = self.zoom_buf.pop(0)
-            self.zoom_buf.append(0)
-            if ready > 0:
-                self.cmd.zoom_in()
-            elif ready < 0:
-                self.cmd.zoom_out()
-
-            # IDEA_AG Schmitt-trigger hysteresis around refZ
-            delta_z = dC - self.ref_z
-            if self.zoom_mode == "IDLE":
-                if delta_z <= -ZOOM_TRIGGER_CM:
-                    self.zoom_mode = "ZOOMING_IN"
-                    print("[STATUS] ZOOM_IN_STARTED")
-                elif delta_z >= ZOOM_TRIGGER_CM:
-                    self.zoom_mode = "ZOOMING_OUT"
-                    print("[STATUS] ZOOM_OUT_STARTED")
-            elif self.zoom_mode == "ZOOMING_IN":
-                if delta_z >= -ZOOM_RELEASE_CM:
-                    self.zoom_mode = "IDLE"
-                    print("[STATUS] ZOOM_STOPPED")
-            elif self.zoom_mode == "ZOOMING_OUT":
-                if delta_z <= ZOOM_RELEASE_CM:
-                    self.zoom_mode = "IDLE"
-                    print("[STATUS] ZOOM_STOPPED")
-
-            if self.zoom_mode != "IDLE" and (now - self.last_zoom_emit >= ZOOM_CADENCE_S):
-                self.zoom_buf[-1] = 1 if self.zoom_mode == "ZOOMING_IN" else -1
-                self.last_zoom_emit = now
+            elif dists[i] > 0 and now - self.last_repeat >= REPEAT_S:
+                self.hold_action()
+                self.last_repeat = now
 
 
 # ---------------- Serial Port Discovery & Main Loop ----------------
@@ -396,7 +308,11 @@ def main():
     parser = argparse.ArgumentParser(description="Touchless T-Bar USB Serial Backend")
     parser.add_argument("--port", help="Serial port (e.g. COM5). Auto-detects if omitted.")
     parser.add_argument("--dry-run", action="store_true", help="Log commands without sending OS keys.")
+    parser.add_argument("--debug", action="store_true", help="Print every sensor frame.")
     args = parser.parse_args()
+    if args.debug:
+        global LOG_INTERVAL_S
+        LOG_INTERVAL_S = 0.0
 
     port = args.port or find_esp32_port()
     if not port:
